@@ -193,6 +193,21 @@ class SceneRepository(private val context: Context) {
     }
 
     /**
+     * Re-applies a pack that is already on disk. The download path exists only to fill the cache, so
+     * a saved wallpaper needs no network and no progress UI: mark it pending and the wallpaper
+     * service picks it up the moment the user confirms in the system picker, exactly as it does
+     * after a fresh download.
+     *
+     * @return the scene, or null if the pack directory is gone or its scene.json will not parse -
+     *   in which case the caller must not open the picker on a wallpaper that cannot be drawn.
+     */
+    fun applyCachedWallpaper(id: String): DepthScene? {
+        val scene = loadStoredScene(id) ?: return null
+        markScenePending(scene)
+        return scene
+    }
+
+    /**
      * Removes a pack and any pointer still aimed at it. Dropping the pointers matters: a scene id
      * left in preferences with no files behind it makes `loadCachedOrBundled` fall through to the
      * stale inline scene JSON from the pre-per-pack-directory builds, so the wallpaper would keep

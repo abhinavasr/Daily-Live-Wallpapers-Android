@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 11 and below (android:fullBackupContent).
+
+  Downloaded packs are layer art the server can hand back at any time, so backing them up buys
+  nothing and costs a great deal: Auto Backup allows 25 MB per app and a browsing user's cache
+  passes that on its own, at which point Android silently stops backing the app up at all - taking
+  the favourites and the installation id with it. Excluding the cache is what keeps the small,
+  irreplaceable state backed up.
+
+  Everything not listed here is still included; only the pack cache is dropped.
+-->
+<full-backup-content>
+    <exclude domain="file" path="wallpapers" />
+</full-backup-content>

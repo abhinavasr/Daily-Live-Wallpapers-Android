@@ -1020,7 +1020,13 @@ class MainActivity : Activity() {
                     setPadding(0, dp(6), 0, dp(18))
                 })
             } else {
-                items.forEach { item -> rows.addView(savedRow(item) { confirmDeleteCached(item) { reload() } }) }
+                items.forEach { item ->
+                    rows.addView(savedRow(
+                        item,
+                        onApply = { applyCachedWallpaper(item); dialog.dismiss() },
+                        onDelete = { confirmDeleteCached(item) { reload() } }
+                    ))
+                }
             }
             // ScrollView has no maxHeight, and a WRAP_CONTENT one in a dialog will happily grow past
             // the screen and push the buttons off it, so cap the list once it gets long.
@@ -1047,11 +1053,17 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    private fun savedRow(item: CachedWallpaper, onDelete: () -> Unit): View {
+    private fun savedRow(item: CachedWallpaper, onApply: () -> Unit, onDelete: () -> Unit): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            isClickable = true
+            isFocusable = true
+            background = obtainStyledAttributes(intArrayOf(android.R.attr.selectableItemBackground)).let {
+                val drawable = it.getDrawable(0); it.recycle(); drawable
+            }
+            setOnClickListener { onApply() }
         }
         val thumb = TopCropImageView(this).apply {
             adjustViewBounds = false
@@ -1075,8 +1087,11 @@ class MainActivity : Activity() {
         val meta = TextView(this).apply {
             text = buildString {
                 append(formatBytes(item.sizeBytes))
-                if (item.isApplied) append(" \u00b7 On your home screen")
-                else if (item.isPending) append(" \u00b7 Waiting to be applied")
+                when {
+                    item.isApplied -> append(" \u00b7 On your home screen")
+                    item.isPending -> append(" \u00b7 Tap to finish applying")
+                    else -> append(" \u00b7 Tap to apply")
+                }
             }
             textSize = 12f
             setSingleLine(true)
@@ -1107,6 +1122,26 @@ class MainActivity : Activity() {
         })
         row.addView(delete, LinearLayout.LayoutParams(dp(40), dp(40)))
         return row
+    }
+
+    /**
+     * Applying a saved pack costs nothing but a scene.json read: the assets are already on disk, so
+     * this skips the download path entirely and goes straight to the system picker. The scene is
+     * loaded before the picker opens because a pack whose directory was removed underneath us
+     * (a prune, or storage cleared by the system) would otherwise send the user to confirm a
+     * wallpaper that cannot be drawn.
+     */
+    private fun applyCachedWallpaper(item: CachedWallpaper) {
+        scope.launch {
+            val scene = withContext(Dispatchers.IO) { repository.applyCachedWallpaper(item.id) }
+            if (scene == null) {
+                hideProgress("\u201c${item.title}\u201d is no longer on this device. Download it again from the gallery.")
+                refreshSavedBadge()
+                return@launch
+            }
+            hideProgress("Applying ${scene.title}\u2026")
+            openWallpaperPicker()
+        }
     }
 
     private fun confirmDeleteCached(item: CachedWallpaper, onDone: () -> Unit) {
