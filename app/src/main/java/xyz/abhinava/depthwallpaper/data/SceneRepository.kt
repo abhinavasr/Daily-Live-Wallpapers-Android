@@ -447,6 +447,9 @@ class SceneRepository(private val context: Context) {
         // as unkeyed instead of as a failed match.
         if (key.isNotBlank()) setRequestProperty("X-Api-Key", key)
         if (includeToken) currentToken()?.let { setRequestProperty("Authorization", "Bearer $it") }
+        // What the server needs to decide whether this build is still allowed to talk to it.
+        setRequestProperty("X-App-Version", BuildConfig.VERSION_CODE.toString())
+        setRequestProperty("X-App-Platform", "android")
     }
 
     /**
@@ -513,13 +516,34 @@ class SceneRepository(private val context: Context) {
      * cutoff, which no amount of retrying fixes. Says so, because the generic failure text sends
      * users to check their connection instead of the Play Store.
      */
-    private fun failureFor(code: Int): Nothing = when (code) {
-        401, 403 -> {
-            forgetToken()
-            error("This version of the app is no longer supported. Please update from the Play Store.")
+    /**
+     * @param body the error response, which carries the update notice when there is one. Read
+     *   before throwing because the connection's error stream is gone once this returns.
+     */
+    private fun failureFor(code: Int, body: String?): Nothing {
+        val update = body?.let { parseUpdateRequired(it) }
+        if (update != null) throw update
+        when (code) {
+            401, 403 -> {
+                forgetToken()
+                error("This version of the app is no longer supported. Please update from the Play Store.")
+            }
+            else -> error("HTTP $code")
         }
-        else -> error("HTTP $code")
     }
+
+    private fun parseUpdateRequired(body: String): UpdateRequiredException? {
+        val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        if (json.optString("error") != "update_required") return null
+        return UpdateRequiredException(
+            message = json.optString("message").ifBlank { "Please update to continue." },
+            storeUrl = json.optString("storeUrl").ifBlank { null }
+        )
+    }
+
+    /** Reads an error body without letting a failure to read it mask the real status code. */
+    private fun errorBody(conn: HttpURLConnection): String? =
+        runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull()
 
     private fun httpGetText(url: String): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -530,7 +554,7 @@ class SceneRepository(private val context: Context) {
         }.withClientAuth()
         try {
             val code = conn.responseCode
-            if (code !in 200..299) failureFor(code)
+            if (code !in 200..299) failureFor(code, errorBody(conn))
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
@@ -545,7 +569,7 @@ class SceneRepository(private val context: Context) {
         }.withClientAuth()
         try {
             val code = conn.responseCode
-            if (code !in 200..299) failureFor(code)
+            if (code !in 200..299) failureFor(code, errorBody(conn))
             file.parentFile?.mkdirs()
             file.outputStream().use { out -> conn.inputStream.use { input -> input.copyTo(out) } }
         } finally {
@@ -567,7 +591,7 @@ class SceneRepository(private val context: Context) {
         try {
             conn.outputStream.use { it.write(bytes) }
             val code = conn.responseCode
-            if (code !in 200..299) failureFor(code)
+            if (code !in 200..299) failureFor(code, errorBody(conn))
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()

@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.net.Uri
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
@@ -45,6 +46,7 @@ import kotlinx.coroutines.withContext
 import xyz.abhinava.depthwallpaper.R
 import xyz.abhinava.depthwallpaper.data.CachedWallpaper
 import xyz.abhinava.depthwallpaper.data.SceneRepository
+import xyz.abhinava.depthwallpaper.data.UpdateRequiredException
 import xyz.abhinava.depthwallpaper.data.WallpaperCategory
 import xyz.abhinava.depthwallpaper.data.WallpaperPack
 import xyz.abhinava.depthwallpaper.wallpaper.DepthWallpaperService
@@ -93,6 +95,9 @@ class MainActivity : Activity() {
     private var isRefreshing = false
     private var isDownloading = false
     private var pullStartY = 0f
+    // One dialog only. Several requests fail together on a retired build, and each would
+    // otherwise stack another copy on top of the last.
+    private var updateDialogShown = false
     private val searchDebounce = Handler(Looper.getMainLooper())
     private var pendingSearch: Runnable? = null
 
@@ -1343,8 +1348,48 @@ class MainActivity : Activity() {
     }
 
     private fun friendlyFailure(prefix: String, error: Throwable): String {
+        if (error is UpdateRequiredException) {
+            showUpdateRequiredDialog(error)
+            return error.message
+        }
         val detail = error.message?.takeIf { it.isNotBlank() } ?: "Server may be offline or unreachable. Please try again."
         return "$prefix $detail"
+    }
+
+    /**
+     * Blocks the app rather than warning about it. The server has stopped answering this build, so
+     * behind this dialog is a gallery that cannot load, a search that cannot run and a download
+     * that cannot start -- dismissing it would only hand the user a broken app with no explanation.
+     *
+     * Not cancelable, and back leaves the app rather than dropping behind it. The only ways out are
+     * updating and quitting, which are the only two that lead anywhere.
+     */
+    private fun showUpdateRequiredDialog(error: UpdateRequiredException) {
+        if (isFinishing || isDestroyed || updateDialogShown) return
+        updateDialogShown = true
+        AlertDialog.Builder(this)
+            .setTitle("Update required")
+            .setMessage(error.message)
+            .setCancelable(false)
+            .setPositiveButton("Update") { _, _ ->
+                openStore(error.storeUrl)
+                updateDialogShown = false
+            }
+            .setNegativeButton("Close app") { _, _ -> finish() }
+            .show()
+    }
+
+    /**
+     * The market:// intent opens the Play app straight on the listing; the https URL is the fallback
+     * for a device with no Play app, or with the listing unavailable. Falling back to the browser
+     * matters more than usual here, because the user cannot use the app until they get there.
+     */
+    private fun openStore(storeUrl: String?) {
+        val webUrl = storeUrl?.takeIf { it.isNotBlank() } ?: "https://play.google.com/store/apps/details?id=$packageName"
+        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName"))
+        runCatching { startActivity(market) }
+            .recoverCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(webUrl))) }
+            .onFailure { hideProgress("Could not open the Play Store. Please update the app manually.") }
     }
 
     private fun openWallpaperPicker() {
