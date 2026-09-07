@@ -166,6 +166,88 @@ class SceneRepository(private val context: Context) {
         return File(context.filesDir, "wallpapers/$sceneId/scene.json")
     }
 
+    /**
+     * Everything the app has downloaded, newest first with whatever is applied pinned to the top.
+     * Backs the saved-wallpapers sheet, which is the only way a user can reclaim this space short of
+     * clearing app data - `pruneCachedPacks` alone caps the cache but never lets them choose what goes.
+     */
+    fun listCachedWallpapers(): List<CachedWallpaper> {
+        val appliedId = prefs.getString(KEY_ACTIVE_SCENE_ID, null)
+        val pendingId = prefs.getString(KEY_PENDING_SCENE_ID, null)
+        val root = File(context.filesDir, "wallpapers")
+        return root.listFiles().orEmpty()
+            .filter { it.isDirectory }
+            .map { dir ->
+                val stored = loadStoredScene(dir.name)
+                CachedWallpaper(
+                    id = dir.name,
+                    title = stored?.title?.takeIf { it.isNotBlank() } ?: prettifyId(dir.name),
+                    sizeBytes = directorySize(dir),
+                    savedAt = dir.lastModified(),
+                    isApplied = dir.name == appliedId,
+                    isPending = dir.name == pendingId,
+                    thumbnail = thumbnailAsset(dir)
+                )
+            }
+            .sortedWith(compareByDescending<CachedWallpaper> { it.isApplied }.thenByDescending { it.savedAt })
+    }
+
+    /**
+     * Removes a pack and any pointer still aimed at it. Dropping the pointers matters: a scene id
+     * left in preferences with no files behind it makes `loadCachedOrBundled` fall through to the
+     * stale inline scene JSON from the pre-per-pack-directory builds, so the wallpaper would keep
+     * claiming a wallpaper the user just deleted.
+     */
+    fun deleteCachedWallpaper(id: String): Boolean {
+        val dir = File(File(context.filesDir, "wallpapers"), id)
+        // The id comes off a directory listing, but a separator here would still escape the cache root.
+        if (id.isBlank() || id.contains('/') || id.contains("..") || !dir.isDirectory) return false
+        if (!dir.deleteRecursively()) return false
+        val edit = prefs.edit()
+        if (prefs.getString(KEY_ACTIVE_SCENE_ID, null) == id) {
+            edit.remove(KEY_ACTIVE_SCENE_ID)
+                .remove(KEY_SCENE_ID)
+                .remove(KEY_SCENE_TITLE)
+                .remove(KEY_SCENE_JSON)
+                .remove(KEY_FETCHED_AT)
+        }
+        if (prefs.getString(KEY_PENDING_SCENE_ID, null) == id) {
+            edit.remove(KEY_PENDING_SCENE_ID)
+                .remove(KEY_PENDING_SCENE_TITLE)
+                .remove(KEY_PENDING_AT)
+        }
+        edit.apply()
+        return true
+    }
+
+    /**
+     * @param keepApplied leaves the wallpaper currently on the home screen alone, so a bulk clear
+     *   never blanks the device back to the bundled sample as a side effect.
+     * @return how many packs were actually removed.
+     */
+    fun deleteAllCachedWallpapers(keepApplied: Boolean): Int {
+        return listCachedWallpapers()
+            .filterNot { keepApplied && it.isApplied }
+            .count { deleteCachedWallpaper(it.id) }
+    }
+
+    private fun thumbnailAsset(packDir: File): File? {
+        return File(packDir, "assets").listFiles().orEmpty()
+            .filter { it.isFile && it.extension.lowercase() in THUMBNAIL_EXTENSIONS }
+            // The biggest layer is the full-frame background; the small ones are cutouts that read as
+            // fragments at thumbnail size.
+            .maxByOrNull { it.length() }
+    }
+
+    private fun directorySize(dir: File): Long =
+        dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+
+    private fun prettifyId(id: String): String =
+        id.split('-', '_', ' ')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { word -> word.replaceFirstChar { it.titlecase() } }
+            .ifBlank { id }
+
     fun loadCachedGallery(): List<WallpaperPack> {
         val cached = prefs.getString(KEY_GALLERY_JSON, null) ?: return emptyList()
         return runCatching { parseGallery(cached) }.getOrDefault(emptyList())
@@ -206,6 +288,11 @@ class SceneRepository(private val context: Context) {
                         title = item.optString("title", item.optString("id")),
                         category = item.optString("category", "other").ifBlank { "other" },
                         source = item.optString("source", "unknown"),
+                        // Falls back to the shape the app inferred before the field existed, so a
+                        // response from an older server still classifies correctly.
+                        kind = item.optString("kind").ifBlank {
+                            if (item.optJSONArray("animatedLayers")?.length() ?: 0 > 0) "video" else "parallax"
+                        },
                         publishedAt = item.optString("publishedAt").ifBlank { null },
                         previewUrl = item.optString("previewUrl"),
                         sceneUrl = item.optString("sceneUrl"),
@@ -223,6 +310,9 @@ class SceneRepository(private val context: Context) {
         val arr = JSONArray()
         for (p in packs) arr.put(JSONObject().apply {
             put("id", p.id); put("code", p.code); put("title", p.title); put("source", p.source)
+            // Cached too, or a pack read back from disk offline loses its kind and renders as the
+            // wrong sort of wallpaper.
+            put("kind", p.kind)
             put("category", p.category)
             put("publishedAt", p.publishedAt ?: ""); put("previewUrl", p.previewUrl); put("sceneUrl", p.sceneUrl)
             put("viewCount", p.viewCount); put("likeCount", p.likeCount)
@@ -241,6 +331,7 @@ class SceneRepository(private val context: Context) {
             title = item.optString("title", item.optString("id")),
             category = item.optString("category", "other").ifBlank { "other" },
             source = item.optString("source", "unknown"),
+            kind = item.optString("kind").ifBlank { "parallax" },
             publishedAt = item.optString("publishedAt").ifBlank { null },
             previewUrl = item.optString("previewUrl"),
             sceneUrl = item.optString("sceneUrl"),
@@ -390,5 +481,6 @@ class SceneRepository(private val context: Context) {
         private const val KEY_INSTALLATION_ID = "installation_id"
         private const val KEY_FAVORITES = "favorites"
         private const val MAX_CACHED_PACKS = 8
+        private val THUMBNAIL_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp")
     }
 }
