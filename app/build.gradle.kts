@@ -38,8 +38,8 @@ android {
         applicationId = "xyz.abhinava.depthwallpaper"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.2.9"
+        versionCode = 21
+        versionName = "0.3.0"
         buildConfigField("String", "API_BASE_URL", "\"https://ai.abhinava.xyz/agent\"")
         buildConfigField("String", "CLIENT_API_KEY", "\"$clientApiKey\"")
     }

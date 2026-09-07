@@ -428,16 +428,84 @@ class SceneRepository(private val context: Context) {
     }
 
     /**
-     * The build's client key, on every request the app makes -- API calls and asset downloads
-     * alike. Assets are served straight off nginx today and ignore it, but they are the content
-     * worth gating, so the header goes on now rather than in the build that gates them.
+     * What the app presents on every request.
      *
-     * An empty key (a build made without client-api.properties) sends no header at all rather than
-     * an empty one, so the server counts it as unkeyed instead of as a failed match.
+     * The build key identifies the BUILD and is the same on every phone running it, so on its own
+     * it can only ever be revoked by locking out everyone. The bearer token identifies THIS
+     * INSTALL, which is what makes a single abusive user revocable without touching anyone else.
+     *
+     * Both go on the wire. The token is the one that matters, but the build key has to stay for
+     * now: it is what an install presents before it has minted anything, and it keeps requests
+     * working if a mint fails while the phone is offline.
+     *
+     * @param includeToken false only for the mint request itself, which cannot wait on the token
+     *   it is in the middle of fetching.
      */
-    private fun HttpURLConnection.withClientKey(): HttpURLConnection = apply {
+    private fun HttpURLConnection.withClientAuth(includeToken: Boolean = true): HttpURLConnection = apply {
         val key = BuildConfig.CLIENT_API_KEY
+        // An empty key sends no header rather than an empty one, so the server counts the request
+        // as unkeyed instead of as a failed match.
         if (key.isNotBlank()) setRequestProperty("X-Api-Key", key)
+        if (includeToken) currentToken()?.let { setRequestProperty("Authorization", "Bearer $it") }
+    }
+
+    /**
+     * A usable token, minting one if the stored token is missing or close to expiry.
+     *
+     * Synchronized because the gallery fans out several requests at once on a cold start, and
+     * without it every one of them would mint its own token on first launch.
+     *
+     * Returns the stale token rather than null when minting fails: an expiring token still
+     * verifies, and a phone that is offline or hitting a wobbly server should keep working on what
+     * it has rather than drop to build-key-only auth.
+     */
+    @Synchronized
+    private fun currentToken(): String? {
+        val stored = prefs.getString(KEY_CLIENT_TOKEN, null)
+        val expiresAt = prefs.getLong(KEY_CLIENT_TOKEN_EXPIRES_AT, 0L)
+        if (!stored.isNullOrBlank() && expiresAt - System.currentTimeMillis() > TOKEN_REFRESH_MARGIN_MS) return stored
+        return runCatching { mintClientToken() }.getOrNull() ?: stored
+    }
+
+    /**
+     * Headers for callers that do their own HTTP -- Coil's preview loader, which is the bulk of the
+     * app's requests by count. Without this those requests would be the only ones carrying no
+     * install identity, which would leave per-install rate limiting blind to most of the traffic.
+     */
+    fun clientAuthHeaders(): Map<String, String> = buildMap {
+        val key = BuildConfig.CLIENT_API_KEY
+        if (key.isNotBlank()) put("X-Api-Key", key)
+        currentToken()?.let { put("Authorization", "Bearer $it") }
+    }
+
+    private fun mintClientToken(): String? {
+        if (BuildConfig.CLIENT_API_KEY.isBlank()) return null
+        val payload = JSONObject().apply {
+            put("installationId", installationId())
+            put("platform", "android")
+        }.toString()
+        val response = httpPostJson(
+            "${BuildConfig.API_BASE_URL.trimEnd('/')}/wallpaper-api/client-token",
+            payload,
+            includeToken = false
+        )
+        val token = JSONObject(response).optString("token").takeIf { it.isNotBlank() } ?: return null
+        val expiresAt = runCatching {
+            java.time.Instant.parse(JSONObject(response).optString("expiresAt")).toEpochMilli()
+        }.getOrDefault(System.currentTimeMillis() + TOKEN_FALLBACK_TTL_MS)
+        prefs.edit()
+            .putString(KEY_CLIENT_TOKEN, token)
+            .putLong(KEY_CLIENT_TOKEN_EXPIRES_AT, expiresAt)
+            .apply()
+        return token
+    }
+
+    /**
+     * A rejected token is not worth keeping: it has been revoked, or it outlived a key rotation.
+     * Dropping it means the next request mints a fresh one instead of replaying the dead one.
+     */
+    private fun forgetToken() {
+        prefs.edit().remove(KEY_CLIENT_TOKEN).remove(KEY_CLIENT_TOKEN_EXPIRES_AT).apply()
     }
 
     /**
@@ -446,7 +514,10 @@ class SceneRepository(private val context: Context) {
      * users to check their connection instead of the Play Store.
      */
     private fun failureFor(code: Int): Nothing = when (code) {
-        401, 403 -> error("This version of the app is no longer supported. Please update from the Play Store.")
+        401, 403 -> {
+            forgetToken()
+            error("This version of the app is no longer supported. Please update from the Play Store.")
+        }
         else -> error("HTTP $code")
     }
 
@@ -456,7 +527,7 @@ class SceneRepository(private val context: Context) {
             connectTimeout = 8000
             readTimeout = 12000
             setRequestProperty("Accept", "application/json")
-        }.withClientKey()
+        }.withClientAuth()
         try {
             val code = conn.responseCode
             if (code !in 200..299) failureFor(code)
@@ -471,7 +542,7 @@ class SceneRepository(private val context: Context) {
             requestMethod = "GET"
             connectTimeout = 8000
             readTimeout = 20000
-        }.withClientKey()
+        }.withClientAuth()
         try {
             val code = conn.responseCode
             if (code !in 200..299) failureFor(code)
@@ -482,7 +553,7 @@ class SceneRepository(private val context: Context) {
         }
     }
 
-    private fun httpPostJson(url: String, json: String): String {
+    private fun httpPostJson(url: String, json: String, includeToken: Boolean = true): String {
         val bytes = json.toByteArray(Charsets.UTF_8)
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -492,7 +563,7 @@ class SceneRepository(private val context: Context) {
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Content-Length", bytes.size.toString())
-        }.withClientKey()
+        }.withClientAuth(includeToken)
         try {
             conn.outputStream.use { it.write(bytes) }
             val code = conn.responseCode
@@ -518,6 +589,12 @@ class SceneRepository(private val context: Context) {
         private const val KEY_PENDING_AT = "pending_at"
         private const val KEY_INSTALLATION_ID = "installation_id"
         private const val KEY_FAVORITES = "favorites"
+        private const val KEY_CLIENT_TOKEN = "client_token"
+        private const val KEY_CLIENT_TOKEN_EXPIRES_AT = "client_token_expires_at"
+        /** Refresh this far ahead of expiry so a token never dies mid-session. */
+        private const val TOKEN_REFRESH_MARGIN_MS = 3L * 24 * 60 * 60 * 1000
+        /** Only used if the server's expiresAt will not parse; deliberately shorter than the real TTL. */
+        private const val TOKEN_FALLBACK_TTL_MS = 7L * 24 * 60 * 60 * 1000
         private const val MAX_CACHED_PACKS = 8
         private val THUMBNAIL_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp")
     }
