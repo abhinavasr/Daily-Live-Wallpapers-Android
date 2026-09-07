@@ -427,16 +427,39 @@ class SceneRepository(private val context: Context) {
         return "$base/$asset"
     }
 
+    /**
+     * The build's client key, on every request the app makes -- API calls and asset downloads
+     * alike. Assets are served straight off nginx today and ignore it, but they are the content
+     * worth gating, so the header goes on now rather than in the build that gates them.
+     *
+     * An empty key (a build made without client-api.properties) sends no header at all rather than
+     * an empty one, so the server counts it as unkeyed instead of as a failed match.
+     */
+    private fun HttpURLConnection.withClientKey(): HttpURLConnection = apply {
+        val key = BuildConfig.CLIENT_API_KEY
+        if (key.isNotBlank()) setRequestProperty("X-Api-Key", key)
+    }
+
+    /**
+     * A 401 here is not "server down" -- it is this build being older than the server's enforcement
+     * cutoff, which no amount of retrying fixes. Says so, because the generic failure text sends
+     * users to check their connection instead of the Play Store.
+     */
+    private fun failureFor(code: Int): Nothing = when (code) {
+        401, 403 -> error("This version of the app is no longer supported. Please update from the Play Store.")
+        else -> error("HTTP $code")
+    }
+
     private fun httpGetText(url: String): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 8000
             readTimeout = 12000
             setRequestProperty("Accept", "application/json")
-        }
+        }.withClientKey()
         try {
             val code = conn.responseCode
-            if (code !in 200..299) error("HTTP $code")
+            if (code !in 200..299) failureFor(code)
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
@@ -448,10 +471,10 @@ class SceneRepository(private val context: Context) {
             requestMethod = "GET"
             connectTimeout = 8000
             readTimeout = 20000
-        }
+        }.withClientKey()
         try {
             val code = conn.responseCode
-            if (code !in 200..299) error("Asset HTTP $code")
+            if (code !in 200..299) failureFor(code)
             file.parentFile?.mkdirs()
             file.outputStream().use { out -> conn.inputStream.use { input -> input.copyTo(out) } }
         } finally {
@@ -469,11 +492,11 @@ class SceneRepository(private val context: Context) {
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Content-Length", bytes.size.toString())
-        }
+        }.withClientKey()
         try {
             conn.outputStream.use { it.write(bytes) }
             val code = conn.responseCode
-            if (code !in 200..299) error("HTTP $code")
+            if (code !in 200..299) failureFor(code)
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
