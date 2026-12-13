@@ -166,6 +166,103 @@ class SceneRepository(private val context: Context) {
         return File(context.filesDir, "wallpapers/$sceneId/scene.json")
     }
 
+    /**
+     * Everything the app has downloaded, newest first with whatever is applied pinned to the top.
+     * Backs the saved-wallpapers sheet, which is the only way a user can reclaim this space short of
+     * clearing app data - `pruneCachedPacks` alone caps the cache but never lets them choose what goes.
+     */
+    fun listCachedWallpapers(): List<CachedWallpaper> {
+        val appliedId = prefs.getString(KEY_ACTIVE_SCENE_ID, null)
+        val pendingId = prefs.getString(KEY_PENDING_SCENE_ID, null)
+        val root = File(context.filesDir, "wallpapers")
+        return root.listFiles().orEmpty()
+            .filter { it.isDirectory }
+            .map { dir ->
+                val stored = loadStoredScene(dir.name)
+                CachedWallpaper(
+                    id = dir.name,
+                    title = stored?.title?.takeIf { it.isNotBlank() } ?: prettifyId(dir.name),
+                    sizeBytes = directorySize(dir),
+                    savedAt = dir.lastModified(),
+                    isApplied = dir.name == appliedId,
+                    isPending = dir.name == pendingId,
+                    thumbnail = thumbnailAsset(dir)
+                )
+            }
+            .sortedWith(compareByDescending<CachedWallpaper> { it.isApplied }.thenByDescending { it.savedAt })
+    }
+
+    /**
+     * Re-applies a pack that is already on disk. The download path exists only to fill the cache, so
+     * a saved wallpaper needs no network and no progress UI: mark it pending and the wallpaper
+     * service picks it up the moment the user confirms in the system picker, exactly as it does
+     * after a fresh download.
+     *
+     * @return the scene, or null if the pack directory is gone or its scene.json will not parse -
+     *   in which case the caller must not open the picker on a wallpaper that cannot be drawn.
+     */
+    fun applyCachedWallpaper(id: String): DepthScene? {
+        val scene = loadStoredScene(id) ?: return null
+        markScenePending(scene)
+        return scene
+    }
+
+    /**
+     * Removes a pack and any pointer still aimed at it. Dropping the pointers matters: a scene id
+     * left in preferences with no files behind it makes `loadCachedOrBundled` fall through to the
+     * stale inline scene JSON from the pre-per-pack-directory builds, so the wallpaper would keep
+     * claiming a wallpaper the user just deleted.
+     */
+    fun deleteCachedWallpaper(id: String): Boolean {
+        val dir = File(File(context.filesDir, "wallpapers"), id)
+        // The id comes off a directory listing, but a separator here would still escape the cache root.
+        if (id.isBlank() || id.contains('/') || id.contains("..") || !dir.isDirectory) return false
+        if (!dir.deleteRecursively()) return false
+        val edit = prefs.edit()
+        if (prefs.getString(KEY_ACTIVE_SCENE_ID, null) == id) {
+            edit.remove(KEY_ACTIVE_SCENE_ID)
+                .remove(KEY_SCENE_ID)
+                .remove(KEY_SCENE_TITLE)
+                .remove(KEY_SCENE_JSON)
+                .remove(KEY_FETCHED_AT)
+        }
+        if (prefs.getString(KEY_PENDING_SCENE_ID, null) == id) {
+            edit.remove(KEY_PENDING_SCENE_ID)
+                .remove(KEY_PENDING_SCENE_TITLE)
+                .remove(KEY_PENDING_AT)
+        }
+        edit.apply()
+        return true
+    }
+
+    /**
+     * @param keepApplied leaves the wallpaper currently on the home screen alone, so a bulk clear
+     *   never blanks the device back to the bundled sample as a side effect.
+     * @return how many packs were actually removed.
+     */
+    fun deleteAllCachedWallpapers(keepApplied: Boolean): Int {
+        return listCachedWallpapers()
+            .filterNot { keepApplied && it.isApplied }
+            .count { deleteCachedWallpaper(it.id) }
+    }
+
+    private fun thumbnailAsset(packDir: File): File? {
+        return File(packDir, "assets").listFiles().orEmpty()
+            .filter { it.isFile && it.extension.lowercase() in THUMBNAIL_EXTENSIONS }
+            // The biggest layer is the full-frame background; the small ones are cutouts that read as
+            // fragments at thumbnail size.
+            .maxByOrNull { it.length() }
+    }
+
+    private fun directorySize(dir: File): Long =
+        dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+
+    private fun prettifyId(id: String): String =
+        id.split('-', '_', ' ')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { word -> word.replaceFirstChar { it.titlecase() } }
+            .ifBlank { id }
+
     fun loadCachedGallery(): List<WallpaperPack> {
         val cached = prefs.getString(KEY_GALLERY_JSON, null) ?: return emptyList()
         return runCatching { parseGallery(cached) }.getOrDefault(emptyList())
@@ -206,6 +303,11 @@ class SceneRepository(private val context: Context) {
                         title = item.optString("title", item.optString("id")),
                         category = item.optString("category", "other").ifBlank { "other" },
                         source = item.optString("source", "unknown"),
+                        // Falls back to the shape the app inferred before the field existed, so a
+                        // response from an older server still classifies correctly.
+                        kind = item.optString("kind").ifBlank {
+                            if (item.optJSONArray("animatedLayers")?.length() ?: 0 > 0) "video" else "parallax"
+                        },
                         publishedAt = item.optString("publishedAt").ifBlank { null },
                         previewUrl = item.optString("previewUrl"),
                         sceneUrl = item.optString("sceneUrl"),
@@ -223,6 +325,9 @@ class SceneRepository(private val context: Context) {
         val arr = JSONArray()
         for (p in packs) arr.put(JSONObject().apply {
             put("id", p.id); put("code", p.code); put("title", p.title); put("source", p.source)
+            // Cached too, or a pack read back from disk offline loses its kind and renders as the
+            // wrong sort of wallpaper.
+            put("kind", p.kind)
             put("category", p.category)
             put("publishedAt", p.publishedAt ?: ""); put("previewUrl", p.previewUrl); put("sceneUrl", p.sceneUrl)
             put("viewCount", p.viewCount); put("likeCount", p.likeCount)
@@ -241,6 +346,7 @@ class SceneRepository(private val context: Context) {
             title = item.optString("title", item.optString("id")),
             category = item.optString("category", "other").ifBlank { "other" },
             source = item.optString("source", "unknown"),
+            kind = item.optString("kind").ifBlank { "parallax" },
             publishedAt = item.optString("publishedAt").ifBlank { null },
             previewUrl = item.optString("previewUrl"),
             sceneUrl = item.optString("sceneUrl"),
@@ -321,16 +427,134 @@ class SceneRepository(private val context: Context) {
         return "$base/$asset"
     }
 
+    /**
+     * What the app presents on every request.
+     *
+     * The build key identifies the BUILD and is the same on every phone running it, so on its own
+     * it can only ever be revoked by locking out everyone. The bearer token identifies THIS
+     * INSTALL, which is what makes a single abusive user revocable without touching anyone else.
+     *
+     * Both go on the wire. The token is the one that matters, but the build key has to stay for
+     * now: it is what an install presents before it has minted anything, and it keeps requests
+     * working if a mint fails while the phone is offline.
+     *
+     * @param includeToken false only for the mint request itself, which cannot wait on the token
+     *   it is in the middle of fetching.
+     */
+    private fun HttpURLConnection.withClientAuth(includeToken: Boolean = true): HttpURLConnection = apply {
+        val key = BuildConfig.CLIENT_API_KEY
+        // An empty key sends no header rather than an empty one, so the server counts the request
+        // as unkeyed instead of as a failed match.
+        if (key.isNotBlank()) setRequestProperty("X-Api-Key", key)
+        if (includeToken) currentToken()?.let { setRequestProperty("Authorization", "Bearer $it") }
+        // What the server needs to decide whether this build is still allowed to talk to it.
+        setRequestProperty("X-App-Version", BuildConfig.VERSION_CODE.toString())
+        setRequestProperty("X-App-Platform", "android")
+    }
+
+    /**
+     * A usable token, minting one if the stored token is missing or close to expiry.
+     *
+     * Synchronized because the gallery fans out several requests at once on a cold start, and
+     * without it every one of them would mint its own token on first launch.
+     *
+     * Returns the stale token rather than null when minting fails: an expiring token still
+     * verifies, and a phone that is offline or hitting a wobbly server should keep working on what
+     * it has rather than drop to build-key-only auth.
+     */
+    @Synchronized
+    private fun currentToken(): String? {
+        val stored = prefs.getString(KEY_CLIENT_TOKEN, null)
+        val expiresAt = prefs.getLong(KEY_CLIENT_TOKEN_EXPIRES_AT, 0L)
+        if (!stored.isNullOrBlank() && expiresAt - System.currentTimeMillis() > TOKEN_REFRESH_MARGIN_MS) return stored
+        return runCatching { mintClientToken() }.getOrNull() ?: stored
+    }
+
+    /**
+     * Headers for callers that do their own HTTP -- Coil's preview loader, which is the bulk of the
+     * app's requests by count. Without this those requests would be the only ones carrying no
+     * install identity, which would leave per-install rate limiting blind to most of the traffic.
+     */
+    fun clientAuthHeaders(): Map<String, String> = buildMap {
+        val key = BuildConfig.CLIENT_API_KEY
+        if (key.isNotBlank()) put("X-Api-Key", key)
+        currentToken()?.let { put("Authorization", "Bearer $it") }
+    }
+
+    private fun mintClientToken(): String? {
+        if (BuildConfig.CLIENT_API_KEY.isBlank()) return null
+        val payload = JSONObject().apply {
+            put("installationId", installationId())
+            put("platform", "android")
+        }.toString()
+        val response = httpPostJson(
+            "${BuildConfig.API_BASE_URL.trimEnd('/')}/wallpaper-api/client-token",
+            payload,
+            includeToken = false
+        )
+        val token = JSONObject(response).optString("token").takeIf { it.isNotBlank() } ?: return null
+        val expiresAt = runCatching {
+            java.time.Instant.parse(JSONObject(response).optString("expiresAt")).toEpochMilli()
+        }.getOrDefault(System.currentTimeMillis() + TOKEN_FALLBACK_TTL_MS)
+        prefs.edit()
+            .putString(KEY_CLIENT_TOKEN, token)
+            .putLong(KEY_CLIENT_TOKEN_EXPIRES_AT, expiresAt)
+            .apply()
+        return token
+    }
+
+    /**
+     * A rejected token is not worth keeping: it has been revoked, or it outlived a key rotation.
+     * Dropping it means the next request mints a fresh one instead of replaying the dead one.
+     */
+    private fun forgetToken() {
+        prefs.edit().remove(KEY_CLIENT_TOKEN).remove(KEY_CLIENT_TOKEN_EXPIRES_AT).apply()
+    }
+
+    /**
+     * A 401 here is not "server down" -- it is this build being older than the server's enforcement
+     * cutoff, which no amount of retrying fixes. Says so, because the generic failure text sends
+     * users to check their connection instead of the Play Store.
+     */
+    /**
+     * @param body the error response, which carries the update notice when there is one. Read
+     *   before throwing because the connection's error stream is gone once this returns.
+     */
+    private fun failureFor(code: Int, body: String?): Nothing {
+        val update = body?.let { parseUpdateRequired(it) }
+        if (update != null) throw update
+        when (code) {
+            401, 403 -> {
+                forgetToken()
+                error("This version of the app is no longer supported. Please update from the Play Store.")
+            }
+            else -> error("HTTP $code")
+        }
+    }
+
+    private fun parseUpdateRequired(body: String): UpdateRequiredException? {
+        val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        if (json.optString("error") != "update_required") return null
+        return UpdateRequiredException(
+            message = json.optString("message").ifBlank { "Please update to continue." },
+            storeUrl = json.optString("storeUrl").ifBlank { null }
+        )
+    }
+
+    /** Reads an error body without letting a failure to read it mask the real status code. */
+    private fun errorBody(conn: HttpURLConnection): String? =
+        runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull()
+
     private fun httpGetText(url: String): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 8000
             readTimeout = 12000
             setRequestProperty("Accept", "application/json")
-        }
+        }.withClientAuth()
         try {
             val code = conn.responseCode
-            if (code !in 200..299) error("HTTP $code")
+            if (code !in 200..299) failureFor(code, errorBody(conn))
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
@@ -342,10 +566,10 @@ class SceneRepository(private val context: Context) {
             requestMethod = "GET"
             connectTimeout = 8000
             readTimeout = 20000
-        }
+        }.withClientAuth()
         try {
             val code = conn.responseCode
-            if (code !in 200..299) error("Asset HTTP $code")
+            if (code !in 200..299) failureFor(code, errorBody(conn))
             file.parentFile?.mkdirs()
             file.outputStream().use { out -> conn.inputStream.use { input -> input.copyTo(out) } }
         } finally {
@@ -353,7 +577,7 @@ class SceneRepository(private val context: Context) {
         }
     }
 
-    private fun httpPostJson(url: String, json: String): String {
+    private fun httpPostJson(url: String, json: String, includeToken: Boolean = true): String {
         val bytes = json.toByteArray(Charsets.UTF_8)
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -363,11 +587,11 @@ class SceneRepository(private val context: Context) {
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Content-Length", bytes.size.toString())
-        }
+        }.withClientAuth(includeToken)
         try {
             conn.outputStream.use { it.write(bytes) }
             val code = conn.responseCode
-            if (code !in 200..299) error("HTTP $code")
+            if (code !in 200..299) failureFor(code, errorBody(conn))
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
@@ -389,6 +613,13 @@ class SceneRepository(private val context: Context) {
         private const val KEY_PENDING_AT = "pending_at"
         private const val KEY_INSTALLATION_ID = "installation_id"
         private const val KEY_FAVORITES = "favorites"
+        private const val KEY_CLIENT_TOKEN = "client_token"
+        private const val KEY_CLIENT_TOKEN_EXPIRES_AT = "client_token_expires_at"
+        /** Refresh this far ahead of expiry so a token never dies mid-session. */
+        private const val TOKEN_REFRESH_MARGIN_MS = 3L * 24 * 60 * 60 * 1000
+        /** Only used if the server's expiresAt will not parse; deliberately shorter than the real TTL. */
+        private const val TOKEN_FALLBACK_TTL_MS = 7L * 24 * 60 * 60 * 1000
         private const val MAX_CACHED_PACKS = 8
+        private val THUMBNAIL_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp")
     }
 }

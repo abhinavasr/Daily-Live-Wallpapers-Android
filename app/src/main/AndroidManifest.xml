@@ -8,6 +8,9 @@
     <application
         android:name=".WallpaperApp"
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="Daily Live Wallpapers"
         android:roundIcon="@mipmap/ic_launcher"

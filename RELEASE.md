@@ -2,8 +2,8 @@
 
 ## Current Play upload artifact
 
-- Version name: `0.2.2`
-- Version code: `13`
+- Version name: `0.3.2`
+- Version code: `23`
 - Application ID: `xyz.abhinava.depthwallpaper`
 - Target SDK: `36` / Android 16
 - Optimization: R8 enabled (`minifyReleaseWithR8`) and release resource shrinking enabled

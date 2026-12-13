@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12 and above (android:dataExtractionRules). Same reasoning as backup_rules.xml: the pack
+  cache is re-downloadable bulk and would blow the backup quota.
+
+  Excluded from device-transfer as well as cloud-backup. A direct phone-to-phone transfer has no
+  25 MB limit, but shipping tens of MB of art the new device can fetch on demand only makes the
+  transfer slower.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="wallpapers" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="wallpapers" />
+    </device-transfer>
+</data-extraction-rules>
