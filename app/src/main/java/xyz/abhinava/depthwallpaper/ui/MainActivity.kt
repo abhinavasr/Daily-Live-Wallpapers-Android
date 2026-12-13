@@ -3,12 +3,14 @@ package xyz.abhinava.depthwallpaper.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.WallpaperManager
+import android.content.SharedPreferences
 import android.content.ComponentName
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.net.Uri
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,9 +19,7 @@ import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
-import android.view.Menu
-import android.view.MenuItem
-import android.view.MotionEvent
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -33,11 +33,15 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import coil.load
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -50,6 +54,7 @@ import xyz.abhinava.depthwallpaper.data.UpdateRequiredException
 import xyz.abhinava.depthwallpaper.data.WallpaperCategory
 import xyz.abhinava.depthwallpaper.data.WallpaperPack
 import xyz.abhinava.depthwallpaper.wallpaper.DepthWallpaperService
+import java.io.IOException
 import java.time.Instant
 import java.util.Locale
 
@@ -82,6 +87,9 @@ class MainActivity : Activity() {
     private lateinit var loadingOverlay: FrameLayout
     private lateinit var overlayStatus: TextView
     private lateinit var overlayProgress: ProgressBar
+    private lateinit var overlayCancel: Button
+    private lateinit var swipeRefresh: SwipeRefreshLayout
+    private lateinit var uiPrefs: SharedPreferences
     private lateinit var repository: SceneRepository
 
     private var allPacks: List<WallpaperPack> = emptyList()
@@ -93,8 +101,9 @@ class MainActivity : Activity() {
     private var currentSort = DEFAULT_SORT
     private var searchQuery = ""
     private var isRefreshing = false
-    private var isDownloading = false
-    private var pullStartY = 0f
+    private var downloadJob: Job? = null
+    private var awaitingPicker = false
+    private var backCallback: Any? = null
     // One dialog only. Several requests fail together on a retired build, and each would
     // otherwise stack another copy on top of the last.
     private var updateDialogShown = false
@@ -107,6 +116,16 @@ class MainActivity : Activity() {
         actionBar?.hide()
         repository = SceneRepository(this)
         favoriteIds = repository.loadFavoriteIds()
+        uiPrefs = getSharedPreferences(UI_PREFS, MODE_PRIVATE)
+        currentSort = uiPrefs.getString(KEY_SORT, null)
+            ?.let { saved -> SortMode.values().firstOrNull { it.name == saved } } ?: DEFAULT_SORT
+        savedInstanceState?.let { state ->
+            currentSection = state.getString(KEY_SECTION)
+                ?.let { saved -> Section.values().firstOrNull { it.name == saved } } ?: Section.BROWSE
+            currentCategory = state.getString(KEY_CATEGORY)
+            searchQuery = state.getString(KEY_SEARCH).orEmpty()
+            awaitingPicker = state.getBoolean(KEY_AWAITING_PICKER)
+        }
 
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -170,10 +189,20 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) })
-        content.addView(FrameLayout(this).apply {
-            addView(galleryList, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            addView(emptyView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        swipeRefresh = SwipeRefreshLayout(this).apply {
+            setColorSchemeColors(ACCENT)
+            // The child is a FrameLayout, which never reports it can scroll; ask the grid instead,
+            // or a pull anywhere in a scrolled-down list would trigger a refresh.
+            setOnChildScrollUpCallback { _, _ ->
+                galleryList.visibility == View.VISIBLE && galleryList.canScrollVertically(-1)
+            }
+            setOnRefreshListener { refreshGallery(showLoading = false) }
+            addView(FrameLayout(this@MainActivity).apply {
+                addView(galleryList, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                addView(emptyView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+            })
+        }
+        content.addView(swipeRefresh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         loadingOverlay = createLoadingOverlay()
         setContentView(FrameLayout(this).apply {
@@ -182,7 +211,13 @@ class MainActivity : Activity() {
             addView(loadingOverlay)
         })
         applyInsets()
-        installPullToRefresh()
+        if (searchQuery.isNotEmpty()) {
+            searchBar.visibility = View.VISIBLE
+            // Setting the text fires the watcher, which would queue a redundant search.
+            searchInput.setText(searchQuery)
+            pendingSearch?.let { searchDebounce.removeCallbacks(it) }
+            pendingSearch = null
+        }
 
         val cached = repository.loadCachedGallery()
         if (cached.isNotEmpty()) {
@@ -198,31 +233,59 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        menu.add(0, MENU_BROWSE, 1, "All wallpapers").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
-        menu.add(0, MENU_FAVORITES, 2, "Favourites").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
-        menu.add(0, MENU_SEARCH, 3, "Search").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
-        menu.add(0, MENU_CODE, 4, "Enter wallpaper code").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
-        menu.add(0, MENU_SAVED, 5, "Saved wallpapers").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
-        menu.add(0, MENU_REFRESH, 6, "Refresh").setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
-        return true
-    }
-
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        return when (item.itemId) {
-            MENU_BROWSE -> { switchSection(Section.BROWSE); true }
-            MENU_FAVORITES -> { switchSection(Section.FAVORITES); true }
-            MENU_SEARCH -> { toggleSearch(); true }
-            MENU_CODE -> { showCodeDialog(); true }
-            MENU_SAVED -> { showSavedWallpapersDialog(); true }
-            MENU_REFRESH -> { refreshGallery(showLoading = true); true }
-            else -> super.onOptionsItemSelected(item)
-        }
-    }
-
     override fun onResume() {
         super.onResume()
         refreshSavedBadge()
+        if (awaitingPicker) {
+            awaitingPicker = false
+            confirmWallpaperApplied()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_SECTION, currentSection.name)
+        outState.putString(KEY_CATEGORY, currentCategory)
+        outState.putString(KEY_SEARCH, searchQuery)
+        outState.putBoolean(KEY_AWAITING_PICKER, awaitingPicker)
+    }
+
+    /**
+     * Back walks the user out of whatever they narrowed into (a download, search, then a category
+     * or Favourites) before leaving the app. Targeting API 36 turns predictive back on, which no
+     * longer calls onBackPressed, so an OnBackInvokedCallback is registered only while there is
+     * something to undo; otherwise the system keeps its back-to-home animation.
+     */
+    private fun hasBackStep(): Boolean =
+        downloadJob != null ||
+            searchBar.visibility == View.VISIBLE ||
+            currentSection != Section.BROWSE ||
+            currentCategory != null
+
+    private fun handleBackStep() {
+        when {
+            downloadJob != null -> cancelDownload()
+            searchBar.visibility == View.VISIBLE -> toggleSearch()
+            else -> switchSection(Section.BROWSE)
+        }
+    }
+
+    private fun updateBackHandling() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val wanted = hasBackStep()
+        if (wanted && backCallback == null) {
+            val callback = OnBackInvokedCallback { handleBackStep() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+            backCallback = callback
+        } else if (!wanted && backCallback != null) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback as OnBackInvokedCallback)
+            backCallback = null
+        }
+    }
+
+    @Deprecated("Only reached below API 33; newer versions go through OnBackInvokedCallback.")
+    override fun onBackPressed() {
+        if (hasBackStep()) handleBackStep() else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     override fun onDestroy() {
@@ -233,8 +296,9 @@ class MainActivity : Activity() {
 
     private fun applyInsets() {
         content.setOnApplyWindowInsetsListener { _, insets ->
-            val system = insets.getInsets(WindowInsets.Type.systemBars())
-            content.setPadding(0, 0, 0, system.bottom)
+            val system = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            // Landscape and cutout devices put bars and notches on the sides too.
+            content.setPadding(system.left, 0, system.right, system.bottom)
             heroImage.layoutParams.height = dp(HERO_HEIGHT_DP) + system.top
             heroSideFade.layoutParams.height = dp(HERO_HEIGHT_DP) + system.top
             (heroBottomFade.layoutParams as FrameLayout.LayoutParams).topMargin =
@@ -496,27 +560,11 @@ class MainActivity : Activity() {
         return bar
     }
 
-    private fun installPullToRefresh() {
-        galleryList.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    if (!galleryList.canScrollVertically(-1)) pullStartY = event.rawY
-                    false
-                }
-                MotionEvent.ACTION_UP -> {
-                    val pulled = event.rawY - pullStartY
-                    if (!isRefreshing && !galleryList.canScrollVertically(-1) && pulled > 180f) {
-                        refreshGallery(showLoading = true)
-                        true
-                    } else false
-                }
-                else -> false
-            }
-        }
-    }
-
     private fun refreshGallery(showLoading: Boolean) {
-        if (isRefreshing) return
+        if (isRefreshing) {
+            if (!showLoading) swipeRefresh.isRefreshing = false
+            return
+        }
         isRefreshing = true
         if (showLoading) showProgress("Refreshing gallery…")
         scope.launch {
@@ -528,6 +576,7 @@ class MainActivity : Activity() {
                 }
             }
             isRefreshing = false
+            swipeRefresh.isRefreshing = false
             result.onSuccess { (packs, taxonomy) ->
                 allPacks = packs
                 categories = taxonomy.ifEmpty { deriveCategories(packs) }
@@ -539,7 +588,7 @@ class MainActivity : Activity() {
                 val cached = repository.loadCachedGallery()
                 if (cached.isNotEmpty()) {
                     allPacks = cached
-                    categories = deriveCategories(cached)
+                    categories = repository.loadCachedCategories().ifEmpty { deriveCategories(cached) }
                     rebuildOrders()
                     renderCurrentSection()
                 }
@@ -569,6 +618,7 @@ class MainActivity : Activity() {
             searchInput.setText("")
             applySearch("")
         }
+        updateBackHandling()
     }
 
     /**
@@ -608,6 +658,7 @@ class MainActivity : Activity() {
         val filtered = orderedPacksForCurrentSection().filter { matchesSearch(it) }
         galleryAdapter.submit(filtered)
         updateEmptyState(filtered.isEmpty())
+        updateBackHandling()
     }
 
     private fun updateEmptyState(isEmpty: Boolean) {
@@ -637,6 +688,7 @@ class MainActivity : Activity() {
             .setSingleChoiceItems(labels, checked) { dialog, which ->
                 currentSort = values[which]
                 updateSortToggle()
+                uiPrefs.edit().putString(KEY_SORT, currentSort.name).apply()
                 rebuildOrders()
                 renderCurrentSection()
                 dialog.dismiss()
@@ -702,7 +754,9 @@ class MainActivity : Activity() {
     private fun matchesSearch(pack: WallpaperPack): Boolean {
         if (searchQuery.isBlank()) return true
         val q = searchQuery.lowercase()
-        return pack.title.lowercase().contains(q) || pack.code.lowercase().contains(q)
+        return pack.title.lowercase().contains(q) ||
+            pack.code.lowercase().contains(q) ||
+            WallpaperCategory.titleFor(pack.category).lowercase().contains(q)
     }
 
     private inner class GalleryViewHolder(
@@ -816,7 +870,12 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER
                 setTextColor(0xFFFFFFFF.toInt())
                 background = roundedRect(0x66000000, 0x00000000, dp(999), 0)
-                setPadding(dp(9), dp(5), dp(9), dp(5))
+                // The old ~24dp pill was easy to miss, and a near-miss opened the download instead.
+                minHeight = dp(36)
+                minWidth = dp(52)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                isClickable = true
+                isFocusable = true
             }
             imageFrame.addView(image)
             imageFrame.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(104), Gravity.BOTTOM))
@@ -878,8 +937,15 @@ class MainActivity : Activity() {
             holder.titleOverlay.text = displayTitle(pack)
             holder.likeButton.text = if (isFav) "\u2665 ${pack.likeCount}" else "\u2661 ${pack.likeCount}"
             holder.likeButton.setTextColor(if (isFav) 0xFFFF6B93.toInt() else 0xFFFFFFFF.toInt())
-            holder.likeButton.setOnClickListener { toggleFavorite(pack, !favoriteIds.contains(pack.id)) }
-            holder.meta.text = "${pack.viewCount} views"
+            val name = displayTitle(pack)
+            holder.likeButton.contentDescription =
+                if (isFav) "Remove $name from favourites" else "Add $name to favourites"
+            holder.likeButton.setOnClickListener { view ->
+                view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                toggleFavorite(pack, !favoriteIds.contains(pack.id))
+            }
+            holder.card.contentDescription = "$name, ${WallpaperCategory.titleFor(pack.category)}. Set as wallpaper"
+            holder.meta.text = "${compactCount(pack.viewCount)} views"
             holder.hint.text = "Code: ${pack.code}"
 
             val url = repository.absoluteUrl(pack.previewUrl)
@@ -1249,30 +1315,65 @@ class MainActivity : Activity() {
     }
 
     private fun downloadPackAndOpenSetter(pack: WallpaperPack) {
-        if (isDownloading) return
-        isDownloading = true
-        showProgress("Starting download for ${pack.title}…")
-        scope.launch {
+        if (downloadJob != null) return
+        val name = displayTitle(pack)
+        showProgress("Starting download for $name…", cancellable = true)
+        downloadJob = scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     repository.recordPackView(pack.id)
                     repository.fetchAndCacheScene(pack.sceneUrl) { completed, total ->
                         scope.launch(Dispatchers.Main) {
-                            if (total > 0) showProgress("Downloading ${pack.title} · $completed/$total", completed, total)
-                            else showProgress("Downloading ${pack.title}…")
+                            // A late progress tick must not reopen the overlay after Cancel.
+                            if (downloadJob == null) return@launch
+                            if (total > 0) showProgress("Downloading $name · $completed/$total", completed, total, cancellable = true)
+                            else showProgress("Downloading $name…", cancellable = true)
                         }
                     }
                 }
             }
-            isDownloading = false
+            downloadJob = null
+            updateBackHandling()
             result.onSuccess { scene ->
                 allPacks = allPacks.map { if (it.id == pack.id) it.copy(viewCount = it.viewCount + 1) else it }
                 repository.markScenePending(scene)
                 refreshSavedBadge()
-                hideProgress("Downloaded ${scene.title}")
+                hideProgress(IDLE_STATUS)
                 openWallpaperPicker()
             }.onFailure { error -> hideProgress(friendlyFailure("Download failed.", error)) }
         }
+        // launch() on Main only dispatches, so downloadJob is set by now: let Back cancel it.
+        updateBackHandling()
+    }
+
+    private fun cancelDownload() {
+        val job = downloadJob ?: return
+        downloadJob = null
+        job.cancel()
+        hideProgress("Download cancelled")
+        updateBackHandling()
+    }
+
+    /**
+     * The system picker returns no result, so check what is actually set; otherwise the user lands
+     * back in the gallery with no sign of whether it worked.
+     */
+    private fun confirmWallpaperApplied(attempt: Int = 0) {
+        if (isFinishing || isDestroyed) return
+        val active = runCatching { WallpaperManager.getInstance(this).wallpaperInfo?.component }.getOrNull()
+        val ours = ComponentName(this, DepthWallpaperService::class.java)
+        when {
+            active == ours -> hideProgress("Live wallpaper set \u2713")
+            // The picker finishes before the wallpaper service commits the change, so the first
+            // look on resume can still see the old wallpaper.
+            attempt < 3 -> searchDebounce.postDelayed({ confirmWallpaperApplied(attempt + 1) }, 600L)
+        }
+    }
+
+    private fun compactCount(value: Int): String = when {
+        value >= 1_000_000 -> String.format(Locale.US, "%.1fM", value / 1_000_000f).replace(".0M", "M")
+        value >= 1_000 -> String.format(Locale.US, "%.1fk", value / 1_000f).replace(".0k", "k")
+        else -> value.toString()
     }
 
     private fun deriveCategories(packs: List<WallpaperPack>): List<WallpaperCategory> {
@@ -1306,6 +1407,16 @@ class MainActivity : Activity() {
         }
         panel.addView(overlayStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         panel.addView(overlayProgress)
+        overlayCancel = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+            text = "Cancel"
+            setTextColor(ACCENT)
+            visibility = View.GONE
+            setOnClickListener { cancelDownload() }
+        }
+        panel.addView(overlayCancel, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
         return FrameLayout(this).apply {
             visibility = View.GONE
             isClickable = true
@@ -1317,7 +1428,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showProgress(message: String, value: Int? = null, max: Int? = null) {
+    private fun showProgress(message: String, value: Int? = null, max: Int? = null, cancellable: Boolean = false) {
+        overlayCancel.visibility = if (cancellable) View.VISIBLE else View.GONE
         status.text = message
         status.visibility = View.VISIBLE
         overlayStatus.text = message
@@ -1343,6 +1455,7 @@ class MainActivity : Activity() {
         progress.isIndeterminate = false
         progress.progress = 0
         loadingOverlay.visibility = View.GONE
+        overlayCancel.visibility = View.GONE
         overlayProgress.isIndeterminate = false
         overlayProgress.progress = 0
     }
@@ -1352,7 +1465,9 @@ class MainActivity : Activity() {
             showUpdateRequiredDialog(error)
             return error.message
         }
-        val detail = error.message?.takeIf { it.isNotBlank() } ?: "Server may be offline or unreachable. Please try again."
+        // Raw socket messages ("Unable to resolve host ...") mean nothing to most people.
+        val detail = if (error is IOException) "Check your connection and try again."
+            else error.message?.takeIf { it.isNotBlank() } ?: "Server may be offline or unreachable. Please try again."
         return "$prefix $detail"
     }
 
@@ -1393,6 +1508,7 @@ class MainActivity : Activity() {
     }
 
     private fun openWallpaperPicker() {
+        awaitingPicker = true
         val component = ComponentName(this, DepthWallpaperService::class.java)
         val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
             putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, component)
@@ -1426,12 +1542,13 @@ class MainActivity : Activity() {
         private const val CARD_IMAGE_RATIO = 1.3f
         private const val HERO_HEIGHT_DP = 150
         private val PAGE_BACKGROUND = 0xFFF8F6FB.toInt()
-        private const val MENU_BROWSE = 2
-        private const val MENU_FAVORITES = 3
-        private const val MENU_SEARCH = 4
-        private const val MENU_CODE = 5
-        private const val MENU_REFRESH = 6
-        private const val MENU_SAVED = 7
         private val DEFAULT_SORT = SortMode.MOST_LIKED
+        private val ACCENT = 0xFF7C4DFF.toInt()
+        private const val UI_PREFS = "gallery_ui"
+        private const val KEY_SORT = "sort_mode"
+        private const val KEY_SECTION = "section"
+        private const val KEY_CATEGORY = "category"
+        private const val KEY_SEARCH = "search"
+        private const val KEY_AWAITING_PICKER = "awaiting_picker"
     }
 }
